@@ -1891,6 +1891,8 @@ class WorkflowRuntimeState:
     cached_names: tuple[str, ...] = ()
     cached_views: dict[str, str] = field(default_factory=dict)
     cached_worker_context: dict[str, Any] | None = None
+    snapshot_pending: bool = False
+    snapshot_seq: int = 0
     pending_tasks: dict[OpId, _WorkflowTask] = field(default_factory=dict)
     tick_timer_op: OpId | None = None
     tick_active: bool = False
@@ -1968,6 +1970,8 @@ def _apply_snapshot(state: Any, snapshot: dict[str, Any] | None) -> None:
         rt.cached_views = dict(snapshot["views"])
     if "worker_context" in snapshot and snapshot["worker_context"] is not None:
         rt.cached_worker_context = dict(snapshot["worker_context"])
+    rt.snapshot_pending = False
+    rt.snapshot_seq += 1
 
 
 # ---------------------------------------------------------------------------
@@ -2958,7 +2962,8 @@ class WorkflowStoreDriver(QueuedWorkerDriver):
             adopted: list[str] = []
             managed_updates: dict[str, dict[str, Any]] = {}
             notices: list[str] = []
-            for wf_name in list_workflow_names(self._root):
+            all_names = tuple(list_workflow_names(self._root))
+            for wf_name in all_names:
                 store = self._store(wf_name)
                 control = store.control()
                 holder = control.get("controller") or {}
@@ -2977,11 +2982,24 @@ class WorkflowStoreDriver(QueuedWorkerDriver):
                     )
                 except Exception as exc:
                     notices.append(f"Workflow {wf_name} could not resume after a restart: {exc}")
+            if not all_names:
+                snapshot: dict[str, Any] | None = {
+                    "names": (),
+                    "views": {"wf:index": DEFAULT_EMPTY_INDEX},
+                    "worker_context": None,
+                }
+            elif not adopted and p.get("defer_snapshot_if_empty"):
+                snapshot = None
+            else:
+                snapshot = self._build_snapshot(
+                    viewer_session_id=me["session_id"], default_model=default_model
+                )
             return {
                 "adopted": adopted,
+                "known_names": all_names,
                 "managed_updates": managed_updates,
                 "notices": notices,
-                "snapshot": self._build_snapshot(viewer_session_id=me["session_id"], default_model=default_model),
+                "snapshot": snapshot,
             }
 
         if op == "rediscover_apply":
@@ -4132,26 +4150,47 @@ class WorkflowController:
 
     # -- startup adoption & reload rediscovery (pure generators) -----------------
 
-    def adopt(self, state):
-        """After a restart or reload, keep running workflows this session controlled."""
+    def adopt(self, state, *, defer_snapshot_if_empty: bool = False):
+        """After a restart or reload, keep running workflows this session controlled.
+
+        Returns ``(adopted_names, snapshot_deferred)`` when ``defer_snapshot_if_empty``
+        is enabled; otherwise returns ``adopted_names`` for backward compatibility.
+        """
         self.bind(state)
         if not self.me or self.adopted_instance == self.me["instance_id"]:
-            return []
+            return ([], False) if defer_snapshot_if_empty else []
         self.adopted_instance = self.me["instance_id"]
         if self.launch is None:
+            if defer_snapshot_if_empty:
+                _wf_runtime(state).snapshot_pending = True
+                return ([], True)
             snap = yield WorkflowStoreRequest(op="snapshot", params=self._snap_params())
             _apply_snapshot(state, snap)
             return []
         res = yield WorkflowStoreRequest(
             op="adopt",
-            params={**self._snap_params(), "me": dict(self.me), "launch": dict(self.launch)},
+            params={
+                **self._snap_params(),
+                "me": dict(self.me),
+                "launch": dict(self.launch),
+                "defer_snapshot_if_empty": bool(defer_snapshot_if_empty),
+            },
         )
-        _apply_snapshot(state, res.get("snapshot"))
+        snapshot_deferred = False
+        if res.get("snapshot") is not None:
+            _apply_snapshot(state, res.get("snapshot"))
+        elif defer_snapshot_if_empty:
+            rt = _wf_runtime(state)
+            if "known_names" in res:
+                rt.cached_names = tuple(res["known_names"])
+            rt.snapshot_pending = True
+            snapshot_deferred = True
         for wf_name, entry in res.get("managed_updates", {}).items():
             self.managed[wf_name] = entry
         for text in res.get("notices", []):
             self.notice(text)
-        return list(res.get("adopted", []))
+        adopted = list(res.get("adopted", []))
+        return (adopted, snapshot_deferred) if defer_snapshot_if_empty else adopted
 
     def rediscover_workflows(self, names: Sequence[str]):
         """Rediscover live worker sessions after parent reload via ``DiscoverSessions`` + ``AdoptSession``."""
@@ -4478,10 +4517,34 @@ class WorkflowsPlugin:
                 LOG.exception("Workflow scheduler tick failed: %s", val)
         elif not ok:
             LOG.warning("Workflow %s task failed: %s", task.kind, val)
-        self.drain_notices(state, emit, wake=(task.kind != "startup"))
+        self.drain_notices(state, emit, wake=(task.kind not in {"startup", "startup_snapshot"}))
         if task.kind == "startup" and getattr(state, "pending_interrupts", None):
             emit(InterruptQueued(source="workflow_notices"))
+        if (
+            task.kind == "startup"
+            and ok
+            and isinstance(val, dict)
+            and val.get("needs_deferred_snapshot")
+            and hasattr(state, "io")
+            and state.io is not None
+        ):
+            self.start_event_task(
+                state,
+                emit,
+                "startup_snapshot",
+                self._startup_snapshot_gen(state),
+                hold_readiness=None,
+            )
         self.ensure_tick_timer(state)
+
+    def _startup_snapshot_gen(self, state: State):
+        controller = self.controller
+        controller.bind(state)
+        rt = _wf_runtime(state)
+        start_seq = rt.snapshot_seq
+        snap = yield WorkflowStoreRequest(op="snapshot", params=controller._snap_params())
+        if rt.snapshot_seq == start_seq:
+            _apply_snapshot(state, snap)
 
     def drain_notices(self, state: State, emit: EmitFn, *, wake: bool) -> int:
         rt = _wf_runtime(state)
@@ -5084,7 +5147,9 @@ class WorkflowBuffers:
         rt = _wf_runtime(state)
         text = rt.cached_views.get(buffer_id)
         if text is None:
-            if buffer_id == "wf:index":
+            if rt.snapshot_pending:
+                text = "Workflow snapshot is still loading; retry shortly."
+            elif buffer_id == "wf:index":
                 text = DEFAULT_EMPTY_INDEX
             else:
                 wf_name = check_workflow_name(parts[1])
@@ -5246,17 +5311,25 @@ class WorkflowNotices(InterruptCheck):
                     controller.errors[name] = message
                     controller.notice(message)
 
-    def _startup_controller_gen(self, state: State):
+    def _startup_controller_gen(self, state: State, *, is_restore: bool = False):
         controller = self.plugin.controller
         controller.bind(state)
         adopted: list[str] = []
+        snapshot_deferred = False
         if _session_meta(state).instance_id:
-            adopted = yield from controller.adopt(state)
+            if is_restore:
+                adopted, snapshot_deferred = yield from controller.adopt(
+                    state, defer_snapshot_if_empty=True
+                )
+            else:
+                adopted = yield from controller.adopt(state)
         else:
             snap = yield WorkflowStoreRequest(op="snapshot", params=controller._snap_params())
             _apply_snapshot(state, snap)
         if adopted:
             yield from controller.rediscover_workflows(adopted)
+            snapshot_deferred = False
+        return {"needs_deferred_snapshot": snapshot_deferred}
 
     def _startup_worker_gen(self, state: State, identity):
         snap = yield WorkflowStoreRequest(
@@ -5402,7 +5475,7 @@ class WorkflowNotices(InterruptCheck):
                 is_restore = isinstance(event, SessionRestored) or bool(getattr(event, "restored", False))
                 self.plugin.start_event_task(
                     state, emit, "startup",
-                    self._startup_controller_gen(state),
+                    self._startup_controller_gen(state, is_restore=is_restore),
                     hold_readiness="workflows" if is_restore else None,
                 )
             else:
@@ -6719,7 +6792,8 @@ class _SimWorkflowRegistry:
             adopted: list[str] = []
             managed_updates: dict[str, dict[str, Any]] = {}
             notices: list[str] = []
-            for wf_name in self.list_names():
+            all_names = tuple(self.list_names())
+            for wf_name in all_names:
                 store = self.store(wf_name)
                 control = store.control()
                 holder = control.get("controller") or {}
@@ -6738,11 +6812,24 @@ class _SimWorkflowRegistry:
                     )
                 except Exception as exc:
                     notices.append(f"Workflow {wf_name} could not resume after a restart: {exc}")
+            if not all_names:
+                snapshot: dict[str, Any] | None = {
+                    "names": (),
+                    "views": {"wf:index": DEFAULT_EMPTY_INDEX},
+                    "worker_context": None,
+                }
+            elif not adopted and p.get("defer_snapshot_if_empty"):
+                snapshot = None
+            else:
+                snapshot = self._build_snapshot(
+                    viewer_session_id=me["session_id"], default_model=default_model
+                )
             return {
                 "adopted": adopted,
+                "known_names": all_names,
                 "managed_updates": managed_updates,
                 "notices": notices,
-                "snapshot": self._build_snapshot(viewer_session_id=me["session_id"], default_model=default_model),
+                "snapshot": snapshot,
             }
 
         if op == "rediscover_apply":
