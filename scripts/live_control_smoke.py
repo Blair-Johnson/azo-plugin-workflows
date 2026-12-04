@@ -134,7 +134,7 @@ agents:
         store.add_item("q_input", title, by="live-control-smoke")
     for number in [1, 2]:
         request = RuntimeLaunch(
-            target=InstanceRef.new_session(), settings=settings, startup_mode="paused",
+            target=InstanceRef(str(uuid.uuid4()), str(uuid.uuid4())), settings=settings, startup_mode="paused",
             title=f"workflow-test-controller-{number}", lifetime="independent",
             startup_system_message="You are a bounded workflow test controller. "
             "Workflow command results are already done. Acknowledge notices without tools. "

@@ -12,7 +12,7 @@ from agent_utils.core.session import Session
 from agent_utils.core.state import Entry, ToolCall
 from agent_utils.core.tool import Tool
 from agent_utils.runtime.simulation import SimulationRuntime
-from agent_zoo.drivers.sessions import SimSessionDriver
+from agent_zoo.testing.sim_sessions import SimSessionDriver
 from agent_zoo.events import (
     AdoptSession,
     DiscoverSessions,
@@ -854,7 +854,6 @@ def test_create_and_update_check_models(runtime):
 def test_plugin_builds_real_default_pipeline(tmp_path, monkeypatch, kind, is_worker):
     import agent_zoo.pipelines as pipelines
     import agent_zoo.plugins.loader as plugins
-    from agent_zoo.features.modes import default_modes
     root = tmp_path / "plugins"
     (root / "default").mkdir(parents=True)
     (root / "default" / "workflows.py").write_text(Path(wf.__file__).read_text())
@@ -867,7 +866,7 @@ def test_plugin_builds_real_default_pipeline(tmp_path, monkeypatch, kind, is_wor
     session.state._session_kind = kind
     pipeline = pipelines.build_default_pipeline(
         session, config={}, skill_paths=[], terminal_backend="headless",
-        mode_defs=default_modes(), include_llm_drivers=False)
+        include_llm_drivers=False)
     session.pipeline = pipeline
     session.step(SessionReady())
     session.render()
@@ -1046,8 +1045,11 @@ def test_event_driven_tool_and_slash_command_pipeline_with_sim_session_driver(tm
     )
 
     # Verify worker finish_task emits SuspendRequested(registry_status="completed") -> SaveCheckpoint -> state.done.
+    from agent_zoo.core.feature_state import session_state
     worker_session = Session(system_prompt="base", token_budget=120000)
-    worker_session.state._session_kind = "wf:miner:agt_discovery_1"
+    worker_meta = session_state(worker_session.state)
+    worker_meta.kind = "wf:miner:agt_discovery_1"
+    worker_meta.parent_session_id = "parent"
     worker_builder = build_default_builder(
         worker_session, config=cfg, include_plugins=False, include_llm_drivers=False,
     )
